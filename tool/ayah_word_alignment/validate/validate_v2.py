@@ -66,6 +66,10 @@ def validate_v2(data: dict[str, Any], *, expected_words: list[str] | None = None
         for m in w.get("madd") or []:
             if m.get("verdict") not in ("ok", "short", "long", "uncertain"):
                 errors.append(f"madd_verdict at {idx}")
+        for t in w.get("tajweed") or []:
+            if t.get("kind") not in ("ghunnah", "qalqalah") or t.get("verdict") not in (
+                    "ok", "short", "long", "missing", "uncertain"):
+                errors.append(f"tajweed at {idx}")
         prev_end = e
 
     for p in data.get("pauses") or []:
@@ -74,6 +78,20 @@ def validate_v2(data: dict[str, Any], *, expected_words: list[str] | None = None
             break
         if not (1 <= int(p["afterWord"]) <= len(words)):
             errors.append("bad_pause_word")
+            break
+
+    first_start = int(words[0]["startMs"])
+    last_end = int(words[-1]["endMs"])
+    for x in data.get("extraSpeech") or []:
+        xs, xe, where = int(x.get("startMs", -1)), int(x.get("endMs", -1)), x.get("where")
+        if where not in ("lead", "tail") or not (0 <= xs < xe <= duration + 50):
+            errors.append("bad_extra_speech")
+            break
+        if where == "lead" and xe > first_start + 30:
+            errors.append("word1_inside_lead_extra")
+            break
+        if where == "tail" and xs < last_end - 30:
+            errors.append("last_word_inside_tail_extra")
             break
 
     tl = data.get("timeline")

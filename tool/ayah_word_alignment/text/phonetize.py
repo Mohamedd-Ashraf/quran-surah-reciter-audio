@@ -31,6 +31,13 @@ YAA = "ي"
 WAW = "و"
 FATHA = "َ"
 MADD_SYMBOLS = frozenset({ALIF, YAA_MADD, WAW_MADD})
+# E7 tajweed qualities.
+NOON_MOKHFAH = "\u06ba"  # ں  ikhfa' / iqlab noon (nasalised)
+MEEM_MOKHFAH = "\u06fe"  # ۾  ikhfa' shafawi meem
+NOON = "\u0646"
+MEEM = "\u0645"
+QALQALA = "\u0687"  # ڇ  qalqala release after a sakin qalqala letter
+GHUNNAH_HARAKAT = 2
 
 # Sentinel lengths → unique per type (see module doc).
 SENTINEL = {
@@ -68,12 +75,25 @@ class MaddRef:
 
 
 @dataclass
+class TajweedRef:
+    """E7: a ghunnah (nasal held ~2 harakat) or a qalqala release."""
+
+    word: int  # 1-based, pipeline word index
+    cluster_index: int
+    kind: str  # "ghunnah" | "qalqalah"
+    symbol: str
+    ph_start: int
+    ph_end: int
+
+
+@dataclass
 class PhoneticAyah:
     surah: int
     ayah: int
     phonemes: str
     word_spans: list[tuple[int, int]]  # per pipeline word: phoneme slice
     madds: list[MaddRef] = field(default_factory=list)
+    tajweed: list[TajweedRef] = field(default_factory=list)
 
 
 def _moshaf():
@@ -208,7 +228,52 @@ def phonetize_ayah(surah: int, ayah: int, our_words: list[str]) -> PhoneticAyah 
 
     madds = _find_madds(phon, ph_owner, out.mappings, char_word, char_off,
                         theirs, our_words, wmap, last_word=len(theirs) - 1)
-    return PhoneticAyah(surah, ayah, phon, word_spans, madds)
+    tajweed = _find_tajweed(phon, ph_owner, out.mappings, char_off, theirs,
+                            our_words, wmap)
+    return PhoneticAyah(surah, ayah, phon, word_spans, madds, tajweed)
+
+
+def _find_tajweed(phon, ph_owner, mappings, char_off, theirs, ours,
+                  wmap) -> list[TajweedRef]:
+    """Ghunnah runs and qalqala releases in the phonetic script.
+
+    * ghunnah: a run of ں / ۾ (ikhfa', iqlab, ikhfa' shafawi), or a run of 3+
+      ن / م (mushaddad, idgham with ghunnah): a plain shadda is only 2.
+    * qalqalah: the ڇ release phoneme, attributed to the letter before it.
+    """
+    ph_char = [-1] * len(phon)
+    for ci, mp in enumerate(mappings):
+        a, b = mp.pos
+        for p in range(a, b):
+            ph_char[p] = ci
+    found: list[TajweedRef] = []
+
+    def add(kind: str, i: int, j: int, anchor: int) -> None:
+        if ph_owner[anchor] < 0 or ph_char[anchor] < 0:
+            return
+        t = ph_owner[anchor]
+        ow = wmap[t]
+        their_cl = _char_cluster_index(theirs[t], char_off[ph_char[anchor]])
+        found.append(TajweedRef(
+            word=ow + 1, cluster_index=_map_cluster(theirs[t], their_cl, ours[ow]),
+            kind=kind, symbol=phon[i], ph_start=i, ph_end=j,
+        ))
+
+    i, n = 0, len(phon)
+    while i < n:
+        ch = phon[i]
+        j = i
+        while j < n and phon[j] == ch:
+            j += 1
+        if ch in (NOON_MOKHFAH, MEEM_MOKHFAH) or (ch in (NOON, MEEM) and j - i >= 3):
+            add("ghunnah", i, j, i)
+        elif ch == QALQALA:
+            k = i - 1
+            while k >= 0 and phon[k] == " ":
+                k -= 1
+            add("qalqalah", i, j, k if k >= 0 else i)
+        i = j
+    return found
 
 
 def _find_madds(phon, ph_owner, mappings, char_word, char_off, theirs,

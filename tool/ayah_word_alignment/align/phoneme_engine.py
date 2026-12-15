@@ -28,7 +28,7 @@ import torch
 
 from text.phonetize import PhoneticAyah
 
-from .repeat_viterbi import viterbi_with_repeats
+from .repeat_viterbi import DEFAULT_JUMP_PENALTY, decode, viterbi_with_repeats
 
 logger = logging.getLogger(__name__)
 
@@ -72,6 +72,33 @@ class MaddOut:
 
 
 @dataclass
+class TajweedOut:
+    """E7: ghunnah length / qalqala presence on one letter."""
+
+    word: int
+    cluster_index: int
+    kind: str  # "ghunnah" | "qalqalah"
+    start_ms: int
+    end_ms: int
+    verdict: str  # ok | short | long | missing | uncertain
+    confidence: float
+    duration_harakat: float | None = None  # ghunnah only
+    probability: float | None = None  # sifat-head P(quality present)
+    subtype: str | None = None  # ghunnah: "ikhfa" | "mushaddad"
+
+
+# Sifat heads used for E7 (label ids from the model's multi-level tokenizer).
+AUX_LEVELS = ("ghonna", "qalqla")
+# Ghunnah "ok" ranges in harakat (time / the ayah's haraka unit), by subtype.
+# ikhfa' (ں ۾): the nasal alone, rule = 2. mushaddad / idgham (نن مم): the
+# span also holds the doubled letter, so it measures longer. Uncalibrated
+# until verified hand labels exist (E3): verdicts carry confidence <= 0.6 and
+# mostly flag shortening, the common mistake.
+GHUNNAH_OK_H = {"ikhfa": (1.4, 5.0), "mushaddad": (3.0, 12.0)}
+GHUNNAH_CONFIDENCE = 0.6
+
+
+@dataclass
 class AyahOut:
     duration_ms: int
     words: list[WordOut]
@@ -85,10 +112,17 @@ class AyahOut:
     timeline: list[list[int]] = field(default_factory=list)
     # Jumps back: {fromWord, toWord, atMs} (1-based words).
     repeats: list[dict[str, int]] = field(default_factory=list)
+    # Speech outside the ayah text (basmala / isti'adha / takbir):
+    # {startMs, endMs, where: "lead"|"tail"}.
+    extra_speech: list[dict[str, Any]] = field(default_factory=list)
+    tajweed: list[TajweedOut] = field(default_factory=list)
 
 
 class PhonemeEngine:
-    def __init__(self, model_name: str = MODEL_NAME, device: str = "cpu") -> None:
+    def __init__(self, model_name: str = MODEL_NAME, device: str = "cpu",
+                 onnx_path: str | None = None) -> None:
+        """``onnx_path``: run the acoustic model with onnxruntime (E8, see
+        :mod:`align.onnx_backend`) instead of torch; same outputs."""
         from quran_muaalem.modeling.modeling_multi_level_ctc import (
             Wav2Vec2BertForMultilevelCTC,
         )
@@ -96,10 +130,24 @@ class PhonemeEngine:
         from transformers import AutoFeatureExtractor
 
         self.device = device
-        self.model = Wav2Vec2BertForMultilevelCTC.from_pretrained(model_name)
-        self.model.to(device, dtype=torch.float32).eval()
+        self.onnx = None
+        if onnx_path:
+            from .onnx_backend import OnnxHeads
+
+            self.onnx = OnnxHeads(onnx_path)
+            self.model = None
+        else:
+            self.model = Wav2Vec2BertForMultilevelCTC.from_pretrained(model_name)
+            self.model.to(device, dtype=torch.float32).eval()
         self.processor = AutoFeatureExtractor.from_pretrained(model_name)
         tok = MultiLevelTokenizer(model_name)
+        # Positive-class id per sifat head, e.g. ghonna "[مغن]", qalqla "[مقلقل]".
+        self.aux_positive: dict[str, int] = {}
+        for lvl, pos in (("ghonna", "[مغن]"), ("qalqla", "[مقلقل]")):
+            ids = {v: k for k, v in tok.id_to_vocab.get(lvl, {}).items()}
+            if pos in ids:
+                self.aux_positive[lvl] = ids[pos]
+        self.last_aux: dict[str, np.ndarray] = {}
         id_to_vocab: dict[int, str] = tok.id_to_vocab["phonemes"]
         self.vocab = {v: k for k, v in id_to_vocab.items()}
         self.id_to_vocab = id_to_vocab
@@ -107,46 +155,64 @@ class PhonemeEngine:
 
     # ── acoustics ────────────────────────────────────────────────────────
     @torch.no_grad()
-    def _logits(self, wave: np.ndarray) -> torch.Tensor:
+    def _logits_levels(self, wave: np.ndarray) -> dict[str, torch.Tensor]:
+        """Log-probs per head: phonemes + the E7 sifat heads (one forward)."""
+        if self.onnx is not None:
+            f = self.processor([wave], sampling_rate=SAMPLE_RATE, return_tensors="np")
+            heads_np = self.onnx(f["input_features"], f["attention_mask"])
+            out = {}
+            for lvl in ("phonemes", *AUX_LEVELS):
+                if lvl in heads_np and (lvl == "phonemes" or lvl in self.aux_positive):
+                    out[lvl] = torch.log_softmax(torch.from_numpy(heads_np[lvl]).float(),
+                                                 dim=-1)
+            return out
         feats = self.processor([wave], sampling_rate=SAMPLE_RATE, return_tensors="pt")
         feats = {k: v.to(self.device) for k, v in feats.items()}
-        out = self.model(**feats, return_dict=False)[0]["phonemes"][0]
-        return torch.log_softmax(out.float(), dim=-1).cpu()
+        heads = self.model(**feats, return_dict=False)[0]
+        out = {"phonemes": torch.log_softmax(heads["phonemes"][0].float(), dim=-1).cpu()}
+        for lvl in AUX_LEVELS:
+            if lvl in heads and lvl in self.aux_positive:
+                out[lvl] = torch.log_softmax(heads[lvl][0].float(), dim=-1).cpu()
+        return out
+
+    def _logits(self, wave: np.ndarray) -> torch.Tensor:
+        return self._logits_levels(wave)["phonemes"]
 
     def emissions(self, wave: np.ndarray) -> tuple[torch.Tensor, float]:
-        """Log-probs [T, C] and ms per frame; windows long audio."""
+        """Phoneme log-probs [T, C] and ms per frame; windows long audio.
+
+        The sifat heads of the same pass are kept in :attr:`last_aux`."""
         n = len(wave)
         total_s = n / SAMPLE_RATE
         if total_s <= WINDOW_S + 1:
-            lp = self._logits(wave)
+            lv = self._logits_levels(wave)
+            self.last_aux = {k: v.numpy() for k, v in lv.items() if k != "phonemes"}
+            lp = lv["phonemes"]
             return lp, (n / SAMPLE_RATE * 1000.0) / lp.shape[0]
         win = int(WINDOW_S * SAMPLE_RATE)
         hop = int((WINDOW_S - OVERLAP_S) * SAMPLE_RATE)
-        pieces: list[torch.Tensor] = []
-        frame_ms = None
+        pieces: dict[str, list[torch.Tensor]] = {}
         start = 0
         while start < n:
             end = min(n, start + win)
-            lp = self._logits(wave[start:end])
-            fm = ((end - start) / SAMPLE_RATE * 1000.0) / lp.shape[0]
-            frame_ms = frame_ms or fm
+            lv = self._logits_levels(wave[start:end])
+            T = lv["phonemes"].shape[0]
+            fm = ((end - start) / SAMPLE_RATE * 1000.0) / T
             keep0 = 0 if start == 0 else int(OVERLAP_S * 500 / fm)
-            keep1 = lp.shape[0] if end >= n else lp.shape[0] - int(OVERLAP_S * 500 / fm)
-            pieces.append(lp[keep0:keep1])
+            keep1 = T if end >= n else T - int(OVERLAP_S * 500 / fm)
+            for k, v in lv.items():
+                pieces.setdefault(k, []).append(v[keep0:keep1])
             if end >= n:
                 break
             start += hop
-        lp = torch.cat(pieces, dim=0)
+        lp = torch.cat(pieces.pop("phonemes"), dim=0)
+        self.last_aux = {k: torch.cat(v, dim=0).numpy() for k, v in pieces.items()
+                         if sum(x.shape[0] for x in v) == lp.shape[0]}
         return lp, (n / SAMPLE_RATE * 1000.0) / lp.shape[0]
 
     # ── alignment ────────────────────────────────────────────────────────
-    def align(self, wave: np.ndarray, ref: PhoneticAyah, words: list[str]) -> AyahOut:
-        duration_ms = int(round(len(wave) / SAMPLE_RATE * 1000))
-        lp, fms = self.emissions(wave)
-        lp_np = lp.numpy()
-        T = lp_np.shape[0]
-
-        # Reference tokens (spaces dropped) with back-map to phoneme index.
+    def _reference_tokens(self, ref: PhoneticAyah):
+        """Token ids (spaces dropped), token->phoneme map, per-word token range."""
         tok_ids: list[int] = []
         tok_ph: list[int] = []
         for pi, ch in enumerate(ref.phonemes):
@@ -157,21 +223,72 @@ class PhonemeEngine:
                 raise ValueError(f"phoneme not in vocab: {ch!r}")
             tok_ids.append(tid)
             tok_ph.append(pi)
-        if 2 * len(tok_ids) + 1 > 4 * T:
-            raise ValueError(f"too_many_tokens:{len(tok_ids)} frames={T}")
-
-        # Token range [a, b) per word.
         word_tok: list[tuple[int, int]] = []
         k = 0
-        for ps, pe in ref.word_spans:
+        for _ps, pe in ref.word_spans:
             a = k
             while k < len(tok_ph) and tok_ph[k] < pe:
                 k += 1
             word_tok.append((a, k))
+        return tok_ids, tok_ph, word_tok
 
-        occs, jumps = viterbi_with_repeats(lp_np, tok_ids, word_tok, blank=BLANK)
+    def sweep(self, wave: np.ndarray, ref: PhoneticAyah,
+              penalties: list[float]) -> dict[str, Any]:
+        """Diagnostics for tuning the jump penalty (E2): one emission pass,
+        one decode per penalty. ``gainPerJump`` is the emission log-prob the
+        jumps buy over the best no-repeat path, per jump: real repeats gain far
+        more than any sane penalty, spurious ones barely clear it."""
+        lp, fms = self.emissions(wave)
+        lp_np = lp.numpy()
+        tok_ids, _, word_tok = self._reference_tokens(ref)
+        base = decode(lp_np, tok_ids, word_tok, blank=BLANK, allow_repeats=False,
+                      fillers=True)
+        out: dict[str, Any] = {"durationMs": int(len(wave) / SAMPLE_RATE * 1000),
+                               "words": len(word_tok), "baseScore": round(base.score, 2),
+                               "extraSpeech": [[x.where, int(x.start * fms), int(x.end * fms)]
+                                               for x in base.extras],
+                               "runs": []}
+        for p in penalties:
+            r = decode(lp_np, tok_ids, word_tok, blank=BLANK, jump_penalty=p,
+                       fillers=True)
+            occ = r.occurrences
+            reps = [[occ[i + 1].word + 1, occ[i].word + 1, int(occ[i + 1].start * fms)]
+                    for i in range(len(occ) - 1) if occ[i + 1].word <= occ[i].word]
+            gain = ((r.score - base.score) - r.jumps * p) / r.jumps if r.jumps else 0.0
+            out["runs"].append({"penalty": p, "jumps": r.jumps,
+                                "gainPerJump": round(gain, 2),
+                                "repeats": reps,
+                                "extraSpeech": [[x.where, int(x.start * fms),
+                                                 int(x.end * fms)] for x in r.extras]})
+        return out
+
+    def align(self, wave: np.ndarray, ref: PhoneticAyah, words: list[str],
+              *, jump_penalty: float = DEFAULT_JUMP_PENALTY,
+              fillers: bool = True) -> AyahOut:
+        duration_ms = int(round(len(wave) / SAMPLE_RATE * 1000))
+        lp, fms = self.emissions(wave)
+        lp_np = lp.numpy()
+        T = lp_np.shape[0]
+
+        # Reference tokens (spaces dropped) with back-map to phoneme index.
+        tok_ids, tok_ph, word_tok = self._reference_tokens(ref)
+        if 2 * len(tok_ids) + 1 > 4 * T:
+            raise ValueError(f"too_many_tokens:{len(tok_ids)} frames={T}")
+
+        occs, jumps, extras = viterbi_with_repeats(
+            lp_np, tok_ids, word_tok, blank=BLANK, jump_penalty=jump_penalty,
+            fillers=fillers,
+        )
         if not occs:
             raise ValueError("empty_path")
+        extra_speech = [
+            {"startMs": int(x.start * fms), "endMs": int(x.end * fms), "where": x.where}
+            for x in extras
+        ]
+        # Audio after the recitation proper ends where tail extra speech starts.
+        speech_limit_ms = next(
+            (x["startMs"] for x in extra_speech if x["where"] == "tail"), duration_ms
+        )
 
         rms_db, rms_ms = _rms_db(wave)
         silence_db = float(np.max(rms_db)) - SILENCE_DB_BELOW_PEAK
@@ -184,7 +301,7 @@ class PhonemeEngine:
         timeline: list[list[int]] = []
         for oi, o in enumerate(occs):
             s_ms = int(o.start * fms)
-            limit = int(occs[oi + 1].start * fms) if oi + 1 < len(occs) else duration_ms
+            limit = int(occs[oi + 1].start * fms) if oi + 1 < len(occs) else speech_limit_ms
             end = int(o.end * fms)
             while end + RMS_WIN_MS <= limit and not is_silent_ms(end):
                 end += RMS_WIN_MS
@@ -233,7 +350,7 @@ class PhonemeEngine:
             fi = first[i]
             start = timeline[fi][1]
             nxt = next((first[j] for j in range(i + 1, n) if j in first), None)
-            nxt_ms = timeline[nxt][1] if nxt is not None else duration_ms
+            nxt_ms = timeline[nxt][1] if nxt is not None else speech_limit_ms
             # Last audible ms before the next *new* word: repeats belong here.
             stop = nxt if nxt is not None else len(timeline)
             speech_end = max(timeline[t][2] for t in range(fi, stop))
@@ -258,6 +375,8 @@ class PhonemeEngine:
             dur = m.end_ms - m.start_ms
             m.duration_harakat = round(dur / haraka_ms, 1) if haraka_ms else None
             m.verdict, m.confidence = _verdict(m)
+        tajweed = self._measure_tajweed(ref, occs, last, timeline, tok_ph, tok_ids,
+                                        lp_np, fms, haraka_ms, greedy)
 
         return AyahOut(
             duration_ms=duration_ms,
@@ -271,6 +390,8 @@ class PhonemeEngine:
                   "frameMs": round(fms, 2), "jumps": jumps},
             timeline=timeline,
             repeats=repeats,
+            extra_speech=extra_speech,
+            tajweed=tajweed,
         )
 
     def _measure_madds(self, ref, occs, last, timeline, tok_ph, greedy, fms, word_tok):
@@ -321,6 +442,92 @@ class PhonemeEngine:
                 )
             )
         return out
+
+
+    def _measure_tajweed(self, ref, occs, last, timeline, tok_ph, tok_ids, lp_np,
+                         fms, haraka_ms, greedy) -> list[TajweedOut]:
+        """E7: ghunnah duration (expect 2 harakat) and qalqala presence, on the
+        word's last occurrence, from the forced path + the sifat heads."""
+        refs = getattr(ref, "tajweed", None) or []
+        if not refs:
+            return []
+        ph_to_tok = {p: kk for kk, p in enumerate(tok_ph)}
+        out: list[TajweedOut] = []
+        for t in refs:
+            wi = t.word - 1
+            if wi not in last:
+                continue
+            ti = last[wi]
+            spans = {kk: (s, e) for kk, s, e in occs[ti].tok_spans}
+            run = [ph_to_tok[p] for p in range(t.ph_start, t.ph_end) if p in ph_to_tok]
+            run = [kk for kk in run if kk in spans]
+            if not run:
+                continue
+            if t.kind == "ghunnah":
+                f0 = spans[run[0]][0]
+                after = [kk for kk in sorted(spans) if kk > run[-1]]
+                f1 = spans[after[0]][0] if after else max(int(timeline[ti][2] / fms),
+                                                          spans[run[-1]][1])
+                f1 = max(f0 + 1, f1)
+                prob = self._aux_presence("ghonna", f0, f1)
+                # Same rule as madd: the nasal lasts until the model's last
+                # spike of the ghunnah symbol (one spike per haraka-ish unit).
+                sym = self.vocab.get(t.symbol)
+                count, last_spike = (_count_spikes(greedy, f0, f1, sym)
+                                     if sym is not None else (0, None))
+                if last_spike is not None:
+                    f1 = last_spike + 1
+                dh = round((f1 - f0) * fms / haraka_ms, 1) if haraka_ms else None
+                if dh is None and count:
+                    # No haraka unit in this ayah: the spike count over the
+                    # reference run (2 for the shadda part) estimates it.
+                    dh = float(max(0, count - (2 if t.symbol in "نم" else 1)) or count)
+                subtype = "mushaddad" if t.symbol in "نم" else "ikhfa"
+                lo, hi = GHUNNAH_OK_H[subtype]
+                if dh is None:
+                    verdict, conf = "uncertain", 0.3
+                elif dh < lo:
+                    verdict, conf = "short", GHUNNAH_CONFIDENCE
+                elif dh > hi:
+                    verdict, conf = "long", 0.4
+                else:
+                    verdict, conf = "ok", GHUNNAH_CONFIDENCE
+                if prob is not None and prob < 0.5 and verdict == "ok":
+                    verdict, conf = "uncertain", 0.4
+                out.append(TajweedOut(t.word, t.cluster_index, "ghunnah",
+                                      int(f0 * fms), int(f1 * fms), verdict, conf,
+                                      duration_harakat=dh, probability=prob,
+                                      subtype=subtype))
+            else:  # qalqalah: the release token plus the letter before it
+                kk = run[0]
+                f0, f1 = spans[kk]
+                prev = [k2 for k2 in sorted(spans) if k2 < kk]
+                g0 = spans[prev[-1]][0] if prev else f0
+                head = self._aux_presence("qalqla", g0, max(f1, g0 + 1))
+                tok_p = float(np.max(np.exp(lp_np[f0:max(f1, f0 + 1), tok_ids[kk]])))
+                prob = head if head is not None else tok_p
+                present = prob >= 0.5 or tok_p >= 0.5
+                conf = round(min(1.0, abs(max(prob, tok_p) - 0.5) * 2), 2)
+                out.append(TajweedOut(t.word, t.cluster_index, "qalqalah",
+                                      int(g0 * fms), int(max(f1, g0 + 1) * fms),
+                                      "ok" if present else "missing", conf,
+                                      probability=round(prob, 3)))
+        return out
+
+    def _aux_presence(self, level: str, f0: int, f1: int) -> float | None:
+        """P(quality) at the most confident non-blank frame of a sifat head."""
+        lp = self.last_aux.get(level)
+        pos = self.aux_positive.get(level)
+        if lp is None or pos is None or f0 >= min(f1, lp.shape[0]):
+            return None
+        seg = np.exp(lp[f0:f1])  # [n, C]; 0 = blank/pad
+        f = int(np.argmin(seg[:, 0]))
+        row = seg[f]
+        others = [c for c in range(1, row.shape[0]) if c != pos]
+        denom = row[pos] + sum(row[c] for c in others)
+        if denom <= 1e-6:
+            return None
+        return round(float(row[pos] / denom), 3)
 
 
 def _token_spans(path: list[int], tok_ids: list[int]) -> list[tuple[int, int]]:

@@ -38,6 +38,17 @@ on:
         required: false
         type: boolean
         default: true
+      acoustic_backend:
+        description: "E8: torch (default) or onnx-int8 (benchmark: measured 4.6x slower on a desktop CPU)"
+        required: false
+        type: choice
+        options: [torch, onnx-int8]
+        default: torch
+      sweep_jump_penalties:
+        description: Diagnostics only - comma list of jump penalties (e.g. -6,-9,-12,-16,-20); writes sweep_shard*.json artifacts, no ayah JSON
+        required: false
+        type: string
+        default: ""
 
 concurrency:
   group: ayah-align-v2-${{ inputs.reciter_id }}
@@ -109,6 +120,22 @@ jobs:
           pip install --index-url https://download.pytorch.org/whl/cpu "torch==2.15.0" "torchaudio==2.11.1"
           pip install -r "$TOOL_ROOT/requirements-v2.txt"
 
+      - name: Cache ONNX model (E8)
+        if: ${{ inputs.acoustic_backend == 'onnx-int8' }}
+        uses: actions/cache@v4
+        with:
+          path: build/onnx
+          key: onnx-int8-muaalem-v3_2-${{ hashFiles('tool/ayah_word_alignment/requirements-v2.txt', 'tool/ayah_word_alignment/align/onnx_backend.py') }}
+
+      - name: Export ONNX int8 (E8)
+        if: ${{ inputs.acoustic_backend == 'onnx-int8' }}
+        run: |
+          pip install onnx onnxruntime onnxscript
+          if [ ! -f build/onnx/muaalem_int8.onnx ]; then
+            (cd "$TOOL_ROOT" && python -m align.onnx_backend --out "$GITHUB_WORKSPACE/build/onnx/muaalem_int8.onnx")
+            find build/onnx -name '*.fp32.onnx' -o -name 'm.*' | xargs -r rm -f
+          fi
+
       - name: Seed prior v2 output (resume)
         if: ${{ inputs.force_rebuild != true }}
         run: |
@@ -122,6 +149,10 @@ jobs:
         run: |
           FORCE=""
           if [ "${{ inputs.force_rebuild }}" = "true" ]; then FORCE="--force-rebuild"; fi
+          ONNX=""
+          if [ "${{ inputs.acoustic_backend }}" = "onnx-int8" ]; then ONNX="--onnx=$GITHUB_WORKSPACE/build/onnx/muaalem_int8.onnx"; fi
+          SWEEP=""
+          if [ -n "${{ inputs.sweep_jump_penalties }}" ]; then SWEEP="--sweep-jump-penalties=${{ inputs.sweep_jump_penalties }}"; fi
           python "$TOOL_ROOT/runner/run_shard_v2.py" \
             --reciter-id "${{ inputs.reciter_id }}" \
             --surahs "${{ inputs.surahs }}" \
@@ -132,7 +163,7 @@ jobs:
             --failed-root build/v2_failed \
             --tmp-dir build/v2_tmp \
             --deadline-minutes 320 \
-            $FORCE
+            $FORCE $SWEEP $ONNX
 
       - uses: actions/upload-artifact@v4
         if: ${{ always() }}
@@ -141,6 +172,7 @@ jobs:
           path: |
             build/v2/${{ inputs.reciter_id }}/**
             build/v2_failed/summary_shard${{ matrix.shard_index }}.json
+            build/v2_failed/sweep_shard${{ matrix.shard_index }}.json
           if-no-files-found: warn
           retention-days: 7
 
@@ -170,9 +202,13 @@ jobs:
           summaries = []
           for shard in sorted(Path("shards").glob("*")):
               for f in shard.rglob("*.json"):
+                  if f.name.startswith("sweep_shard"):
+                      continue
                   if f.name.startswith("summary_shard"):
                       summaries.append(json.loads(f.read_text()))
                       continue
+                  if f.name.startswith("_"):
+                      continue  # seeded _profile.json: rebuilt below
                   rel = f.relative_to(shard)
                   parts = rel.parts
                   # artifact root is build/v2/<rid>/...
@@ -189,7 +225,8 @@ jobs:
           # Rebuild index over every reciter in the v2 tree.
           root = Path(os.environ["OUT_TREE"])
           index = {"schemaVersion": 2, "reciters": [
-              {"reciterId": d.name, "ayahJsonCount": sum(1 for _ in d.rglob("*.json"))}
+              {"reciterId": d.name, "ayahJsonCount": sum(
+                  1 for f in d.rglob("*.json") if not f.name.startswith("_"))}
               for d in sorted(root.iterdir()) if d.is_dir()
           ]}
           (root / "_index.json").write_text(json.dumps(index, indent=2) + "\n")
@@ -198,7 +235,8 @@ jobs:
           report = {"reciterId": rid, "copied": copied, "planned": planned,
                     "failed": len(failed), "failures": failed[:200],
                     "audioSeconds": round(audio, 1), "maxShardWallSeconds": wall,
-                    "total": sum(1 for _ in dest.rglob("*.json"))}
+                    "total": sum(1 for f in dest.rglob("*.json")
+                                 if not f.name.startswith("_"))}
           (rep / "latest.json").write_text(json.dumps(report, ensure_ascii=False, indent=2))
           print({k: v for k, v in report.items() if k != "failures"})
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
@@ -208,14 +246,26 @@ jobs:
         env:
           RID: ${{ inputs.reciter_id }}
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      # E6: reciter consistency profile (median harakat per madd type). The app
+      # uses it as the tatweel length when a madd's own measurement is uncertain.
+      - name: Reciter madd profile
+        run: |
+          python "$TOOL_ROOT/runner/reciter_profile.py" --tree "$OUT_TREE" \
+            --reciter-id "${{ inputs.reciter_id }}" || echo "profile skipped"
+
       - name: Commit (retry on concurrent pushes)
+        id: commit
         if: ${{ inputs.commit_tree }}
         run: |
           git add "$OUT_TREE" reports/v2
           if git diff --cached --quiet; then echo "nothing to commit"; exit 0; fi
           git commit -q -m "word-alignment-v2: ${{ inputs.reciter_id }} [skip ci]"
           for i in 1 2 3 4 5 6; do
-            if git push origin HEAD:main; then exit 0; fi
+            if git push origin HEAD:main; then echo "pushed=true" >> "$GITHUB_OUTPUT"; exit 0; fi
             git pull --rebase -X theirs origin main || true
             # Index is regenerated: take a fresh count after rebase.
             python3 - <<'PY'
@@ -223,7 +273,8 @@ jobs:
           from pathlib import Path
           root = Path("word-alignment-v2")
           idx = {"schemaVersion": 2, "reciters": [
-              {"reciterId": d.name, "ayahJsonCount": sum(1 for _ in d.rglob("*.json"))}
+              {"reciterId": d.name, "ayahJsonCount": sum(
+                  1 for f in d.rglob("*.json") if not f.name.startswith("_"))}
               for d in sorted(root.iterdir()) if d.is_dir()]}
           (root / "_index.json").write_text(json.dumps(idx, indent=2) + "\n")
           PY
@@ -232,3 +283,23 @@ jobs:
             sleep $((i * 7))
           done
           echo "push failed after retries"; exit 1
+
+      # E9: ask jsDelivr to drop its @main copies so apps see new files sooner.
+      # Best-effort: never fails the job. Folders are not purgeable on
+      # jsDelivr, so purge the index, the profile and a sample of ayah files.
+      - name: Purge jsDelivr cache (best-effort)
+        if: ${{ inputs.commit_tree && steps.commit.outputs.pushed == 'true' }}
+        continue-on-error: true
+        run: |
+          RID="${{ inputs.reciter_id }}"
+          BASE="https://purge.jsdelivr.net/gh/${GITHUB_REPOSITORY}@main"
+          paths="$OUT_TREE/_index.json $OUT_TREE/$RID/_profile.json"
+          for s in 1 2 18 36 55 67 112 113 114; do
+            for a in 1 2 3; do paths="$paths $OUT_TREE/$RID/$s/$a.json"; done
+          done
+          n=0
+          for p in $paths; do
+            code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 "$BASE/$p" || echo 000)
+            n=$((n+1)); [ "$code" = "200" ] || echo "purge $p -> $code"
+          done
+          echo "purge requested for $n paths"

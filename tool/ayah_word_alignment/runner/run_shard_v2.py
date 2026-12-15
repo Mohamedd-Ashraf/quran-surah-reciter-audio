@@ -100,6 +100,12 @@ def main() -> int:
     ap.add_argument("--config", type=Path, default=ROOT / "reciters.yaml")
     ap.add_argument("--force-rebuild", action="store_true")
     ap.add_argument("--max-ayahs", type=int, default=0)
+    ap.add_argument("--onnx", default="",
+                    help="E8: run the acoustic model from this ONNX file "
+                         "(align/onnx_backend.py) instead of torch")
+    ap.add_argument("--sweep-jump-penalties", default="",
+                    help="Diagnostics only (E2): comma list, e.g. -6,-9,-12,-16,-20. "
+                         "Writes <failed-root>/sweep_shard<N>.json, no ayah JSON.")
     ap.add_argument("--deadline-minutes", type=float, default=0,
                     help="Stop cleanly after this wall time (resume on rerun)")
     args = ap.parse_args()
@@ -111,6 +117,12 @@ def main() -> int:
         logger.error("unknown reciter %s", args.reciter_id)
         return 2
     folder = rec["everyayah_folder"]
+    # E13: the v2 phonetic reference (quran-transcript) and the acoustic model
+    # are Hafs-only; Warsh reciters stay on v1 until a Warsh phonetizer exists
+    # (docs/planning/word_alignment_v2_warsh.md).
+    if rec.get("rewaya", "hafs") != "hafs" or args.reciter_id.startswith("ar.warsh"):
+        logger.error("v2 supports Hafs only; %s stays on v1", args.reciter_id)
+        return 3
 
     if args.only_ayahs:
         items = parse_only(args.only_ayahs)
@@ -129,6 +141,8 @@ def main() -> int:
     args.tmp_dir.mkdir(parents=True, exist_ok=True)
     args.failed_root.mkdir(parents=True, exist_ok=True)
 
+    sweep_pen = [float(x) for x in args.sweep_jump_penalties.split(",") if x.strip()]
+    sweep: dict[str, dict] = {}
     engine: PhonemeEngine | None = None
     done = skipped = 0
     failures: list[dict] = []
@@ -142,7 +156,7 @@ def main() -> int:
             break
         words = api_words_from_text(ayah_entry(s, a)["aya_text"])
         dest = out_root / str(s) / f"{a}.json"
-        if not args.force_rebuild and existing_ok(dest, words):
+        if not sweep_pen and not args.force_rebuild and existing_ok(dest, words):
             skipped += 1
             continue
         mp3 = args.tmp_dir / f"{s:03d}{a:03d}.mp3"
@@ -153,9 +167,13 @@ def main() -> int:
             if ref is None:
                 raise ValueError("phonetic_word_map")
             if engine is None:
-                engine = PhonemeEngine()
+                engine = PhonemeEngine(onnx_path=args.onnx or None)
             wave = load_mp3(mp3)
             audio_s += len(wave) / SAMPLE_RATE
+            if sweep_pen:
+                sweep[f"{s}:{a}"] = engine.sweep(wave, ref, sweep_pen)
+                done += 1
+                continue
             out = engine.align(wave, ref, words)
             data = to_v2_json(reciter_id=args.reciter_id, surah=s, ayah=a,
                               audio_file=mp3.name, out=out)
@@ -190,6 +208,10 @@ def main() -> int:
     (args.failed_root / f"summary_shard{args.shard_index}.json").write_text(
         json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8"
     )
+    if sweep_pen:
+        (args.failed_root / f"sweep_shard{args.shard_index}.json").write_text(
+            json.dumps({"reciterId": args.reciter_id, "penalties": sweep_pen,
+                        "ayahs": sweep}, ensure_ascii=False), encoding="utf-8")
     logger.info("summary %s", {k: v for k, v in summary.items() if k != "failures"})
     return 0
 

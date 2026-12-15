@@ -17,7 +17,11 @@ from __future__ import annotations
 import argparse
 import json
 import statistics
+import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from hand_labels import HAND_DIR, load_labels, score_hand  # noqa: E402
 
 
 def audio_duration_ms(path: Path) -> int | None:
@@ -95,14 +99,25 @@ def score(gold_dir: Path, pred_root: Path, *, speech: bool = True,
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--gold", type=Path, required=True)
+    ap.add_argument("--gold", type=Path, help="quran.com reference dir (gold.json)")
+    ap.add_argument("--hand", type=Path, nargs="?", const=HAND_DIR,
+                    help="E3: score against verified hand labels (default "
+                         "eval/hand_labels); --pred is then <root>/<reciterId>/...")
+    ap.add_argument("--include-drafts", action="store_true",
+                    help="with --hand: also score unverified drafts (debug only)")
     ap.add_argument("--pred", type=Path, required=True)
     ap.add_argument("--no-speech-edges", action="store_true")
     ap.add_argument("--max-duration-delta-ms", type=int, default=120)
     ap.add_argument("--json", type=Path)
     args = ap.parse_args()
-    res = score(args.gold, args.pred, speech=not args.no_speech_edges,
-                max_duration_delta_ms=args.max_duration_delta_ms)
+    if args.hand is not None:
+        labels = load_labels(args.hand, include_drafts=args.include_drafts)
+        res = score_hand(labels, args.pred)
+    elif args.gold is not None:
+        res = score(args.gold, args.pred, speech=not args.no_speech_edges,
+                    max_duration_delta_ms=args.max_duration_delta_ms)
+    else:
+        ap.error("give --gold or --hand")
     print(json.dumps(res, indent=2))
     if args.json:
         args.json.write_text(json.dumps(res, indent=2), encoding="utf-8")
