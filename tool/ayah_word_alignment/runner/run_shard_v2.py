@@ -100,6 +100,8 @@ def main() -> int:
     ap.add_argument("--config", type=Path, default=ROOT / "reciters.yaml")
     ap.add_argument("--force-rebuild", action="store_true")
     ap.add_argument("--max-ayahs", type=int, default=0)
+    ap.add_argument("--deadline-minutes", type=float, default=0,
+                    help="Stop cleanly after this wall time (resume on rerun)")
     args = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
@@ -132,7 +134,12 @@ def main() -> int:
     failures: list[dict] = []
     audio_s = 0.0
     t0 = time.time()
+    stopped_early = False
     for s, a in items:
+        if args.deadline_minutes and time.time() - t0 > args.deadline_minutes * 60:
+            stopped_early = True
+            logger.warning("deadline reached; stopping (rerun resumes)")
+            break
         words = api_words_from_text(ayah_entry(s, a)["aya_text"])
         dest = out_root / str(s) / f"{a}.json"
         if not args.force_rebuild and existing_ok(dest, words):
@@ -175,6 +182,7 @@ def main() -> int:
         "done": done,
         "skipped": skipped,
         "failed": len(failures),
+        "stoppedEarly": stopped_early,
         "failures": failures,
         "audioSeconds": round(audio_s, 1),
         "wallSeconds": round(time.time() - t0, 1),

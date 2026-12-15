@@ -131,9 +131,11 @@ jobs:
             --output-root build/v2 \
             --failed-root build/v2_failed \
             --tmp-dir build/v2_tmp \
+            --deadline-minutes 320 \
             $FORCE
 
       - uses: actions/upload-artifact@v4
+        if: ${{ always() }}
         with:
           name: v2-${{ inputs.reciter_id }}-shard${{ matrix.shard_index }}
           path: |
