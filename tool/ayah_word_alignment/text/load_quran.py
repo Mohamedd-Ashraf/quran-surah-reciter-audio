@@ -4,11 +4,22 @@ from __future__ import annotations
 
 import json
 import re
+import sys
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
-_TOOL_ROOT = Path(__file__).resolve().parents[1]
+
+def _tool_root() -> Path:
+    if getattr(sys, "frozen", False):
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            return Path(meipass)
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parents[1]
+
+
+_TOOL_ROOT = _tool_root()
 _JSON_SNAPSHOT = _TOOL_ROOT / "testdata" / "quran_ayahs.json"
 _DEFAULT_QURAN_DATA = (
     Path(__file__).resolve().parents[3]
@@ -87,7 +98,7 @@ def load_quran_index(path: str | None = None) -> dict[tuple[int, int], dict[str,
             index = _from_dart(p)
     elif _JSON_SNAPSHOT.is_file():
         index = _from_json(_JSON_SNAPSHOT)
-    elif _DEFAULT_QURAN_DATA.is_file():
+    elif not getattr(sys, "frozen", False) and _DEFAULT_QURAN_DATA.is_file():
         index = _from_dart(_DEFAULT_QURAN_DATA)
     else:
         raise FileNotFoundError(

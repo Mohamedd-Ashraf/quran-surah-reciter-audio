@@ -1,0 +1,13 @@
+# v2 phoneme engine (GitHub Actions CPU). Versions tested together locally.
+# torch CPU wheels: pip install --index-url https://download.pytorch.org/whl/cpu torch torchaudio
+torch==2.15.0
+torchaudio==2.11.1
+transformers==5.27.1
+# Phonetic reference (MIT).
+quran-transcript==0.10.0
+# Acoustic model wrapper — Quran Muaalem License 1.0 (Apache-2.0 + conditions).
+quran-muaalem==0.4.5
+numpy>=1.24.0
+miniaudio>=1.59
+PyYAML>=6.0
+requests>=2.31.0
