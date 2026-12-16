@@ -104,3 +104,100 @@ class HandLabelTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ── in-app checker export (import-app) ─────────────────────────────────────
+from hand_labels import (  # noqa: E402
+    APP_EXPORT_SCHEMA, import_app, label_path, main as hl_main, validate_label,
+)
+
+
+def app_label(status="verified", labeller="Tester", s=1, a=1, **kw):
+    lab = {
+        "reciterId": "ar.husary", "surah": s, "ayah": a, "status": status,
+        "labeller": labeller, "audioUrl": "", "tags": ["tabii"],
+        "words": [{"index": 1, "startMs": 0, "endMs": 500},
+                  {"index": 2, "startMs": 510, "endMs": 1200}],
+        "madd": [{"word": 2, "clusterIndex": 1, "type": "tabii", "harakat": 2,
+                  "startMs": 700, "endMs": 900}],
+        "notes": "",
+    }
+    lab.update(kw)
+    return lab
+
+
+class ImportAppTest(unittest.TestCase):
+    def test_valid_label(self):
+        self.assertEqual(validate_label(app_label()), [])
+
+    def test_schema_errors(self):
+        self.assertTrue(validate_label({"surah": 1}))
+        self.assertIn("verified label needs a labeller",
+                      validate_label(app_label(labeller=" ")))
+        bad = app_label(words=[{"index": 1, "startMs": 0, "endMs": 500},
+                               {"index": 2, "startMs": 400, "endMs": 900}])
+        self.assertTrue(any("starts before" in e for e in validate_label(bad)))
+        bad = app_label(words=[{"index": 2, "startMs": 0, "endMs": 5}])
+        self.assertTrue(validate_label(bad))
+        bad = app_label(madd=[{"word": 9, "type": "tabii", "harakat": 2,
+                               "startMs": 1, "endMs": 2}])
+        self.assertTrue(any("madd word" in e for e in validate_label(bad)))
+        bad = app_label(madd=[{"word": 1, "type": "nope", "harakat": 8,
+                               "startMs": 1, "endMs": 2}])
+        errs = validate_label(bad)
+        self.assertTrue(any("madd type" in e for e in errs))
+        self.assertTrue(any("harakat" in e for e in errs))
+        self.assertTrue(validate_label(app_label(timeline=[[5, 0, 10]])))
+        self.assertTrue(validate_label(app_label(status="maybe")))
+
+    def test_import_writes_and_protects_verified(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            res = import_app({"schema": APP_EXPORT_SCHEMA,
+                              "labels": [app_label(), app_label(a=2, status="draft",
+                                                                labeller="")]}, root)
+            self.assertEqual(sorted(res["written"]), ["ar.husary/1_1", "ar.husary/1_2"])
+            f = label_path(root, "ar.husary", 1, 1)
+            self.assertEqual(json.loads(f.read_text("utf-8"))["status"], "verified")
+            # A later draft never overwrites the verified file.
+            res = import_app({"schema": APP_EXPORT_SCHEMA,
+                              "labels": [app_label(status="draft", labeller="")]}, root)
+            self.assertEqual(res["written"], [])
+            self.assertEqual(len(res["skipped"]), 1)
+            # Invalid ones are reported, valid ones still written.
+            res = import_app({"schema": APP_EXPORT_SCHEMA,
+                              "labels": [app_label(a=3, labeller=""), app_label(a=4)]}, root)
+            self.assertEqual(res["written"], ["ar.husary/1_4"])
+            self.assertEqual(res["invalid"][0][0], "ar.husary/1_3")
+            # The written file loads as verified.
+            self.assertEqual(len(load_labels(root)), 2)
+
+    def test_wrong_schema_rejected(self):
+        with self.assertRaises(ValueError):
+            import_app({"schema": "other", "labels": []}, Path("."))
+
+    def test_cli(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            exp = root / "export.json"
+            exp.write_text(json.dumps({"schema": APP_EXPORT_SCHEMA,
+                                       "labels": [app_label()]}), encoding="utf-8")
+            self.assertEqual(hl_main(["import-app", str(exp), "--root", str(root / "h")]), 0)
+            exp.write_text(json.dumps({"schema": APP_EXPORT_SCHEMA,
+                                       "labels": [app_label(labeller="")]}), encoding="utf-8")
+            self.assertEqual(hl_main(["import-app", str(exp), "--root", str(root / "h")]), 1)
+
+
+class IndexTest(unittest.TestCase):
+    def test_index_lists_labels_only(self):
+        from hand_labels import write_index
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            import_app({"schema": APP_EXPORT_SCHEMA, "labels": [app_label(), app_label(a=7)]},
+                       root)
+            idx = json.loads((root / "_index.json").read_text("utf-8"))
+            self.assertEqual([x["key"] for x in idx["labels"]],
+                             ["ar.husary/1_1", "ar.husary/1_7"])
+            self.assertEqual(write_index(root)["labels"][0]["status"], "verified")
+            # The index itself is never loaded as a label.
+            self.assertEqual(len(load_labels(root, include_drafts=True)), 2)

@@ -255,6 +255,112 @@ def score_hand(labels: list[dict], pred_root: Path) -> dict[str, Any]:
     }
 
 
+# ── in-app checker export (E3) ─────────────────────────────────────────────
+APP_EXPORT_SCHEMA = "noor-hand-labels/1"
+
+
+def validate_label(lab: dict) -> list[str]:
+    """Schema problems of one label (empty when it is usable)."""
+    errs: list[str] = []
+    for k in ("reciterId", "surah", "ayah", "status", "words"):
+        if k not in lab:
+            errs.append(f"missing {k}")
+    if errs:
+        return errs
+    if lab["status"] not in ("draft", "verified"):
+        errs.append(f"bad status {lab['status']!r}")
+    if lab["status"] == "verified" and not str(lab.get("labeller") or "").strip():
+        errs.append("verified label needs a labeller")
+    words = lab.get("words") or []
+    if not words:
+        errs.append("no words")
+    prev_end = -1
+    for i, w in enumerate(words, 1):
+        if int(w.get("index", -1)) != i:
+            errs.append(f"word {i}: index {w.get('index')}")
+            break
+        s, e = int(w.get("startMs", -1)), int(w.get("endMs", -1))
+        if s < 0 or e <= s:
+            errs.append(f"word {i}: span {s}-{e}")
+        if s < prev_end:
+            errs.append(f"word {i}: starts before word {i - 1} ends")
+        prev_end = e
+    for m in lab.get("madd") or []:
+        if m.get("type") not in MADD_TYPES:
+            errs.append(f"madd type {m.get('type')!r}")
+        if not 1 <= int(m.get("harakat", 0)) <= 6:
+            errs.append(f"madd harakat {m.get('harakat')}")
+        if not 1 <= int(m.get("word", 0)) <= len(words):
+            errs.append(f"madd word {m.get('word')}")
+        if int(m.get("endMs", 0)) <= int(m.get("startMs", 0)):
+            errs.append(f"madd span {m.get('startMs')}-{m.get('endMs')}")
+    for row in lab.get("timeline") or []:
+        if len(row) != 3 or not 1 <= int(row[0]) <= len(words) or row[2] <= row[1]:
+            errs.append(f"timeline row {row}")
+            break
+    return errs
+
+
+INDEX_NAME = "_index.json"
+
+
+def write_index(root: Path = HAND_DIR) -> dict:
+    """``_index.json``: every label key with its status, for the app's checker
+    (it cannot list a folder over the CDN)."""
+    items = []
+    for f in sorted(root.rglob("*.json")):
+        if f.name.startswith("_"):
+            continue
+        try:
+            lab = json.loads(f.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            continue
+        if not isinstance(lab, dict) or "words" not in lab:
+            continue
+        items.append({"key": f"{lab['reciterId']}/{lab['surah']}_{lab['ayah']}",
+                      "status": lab.get("status", "draft"),
+                      "tags": lab.get("tags", [])})
+    items.sort(key=lambda x: x["key"])
+    idx = {"schemaVersion": 1, "labels": items}
+    root.mkdir(parents=True, exist_ok=True)
+    (root / INDEX_NAME).write_text(json.dumps(idx, ensure_ascii=False, indent=1) + "\n",
+                                   encoding="utf-8")
+    return idx
+
+
+def import_app(export: dict, root: Path = HAND_DIR) -> dict[str, list]:
+    """Merges an in-app checker export into ``root``. Verified labels are
+    written; drafts only where no verified file exists. Invalid labels are
+    reported and skipped."""
+    if export.get("schema") != APP_EXPORT_SCHEMA:
+        raise ValueError(f"not a {APP_EXPORT_SCHEMA} export: {export.get('schema')!r}")
+    out: dict[str, list] = {"written": [], "skipped": [], "invalid": []}
+    keep = ("reciterId", "surah", "ayah", "status", "labeller", "audioUrl", "tags",
+            "words", "timeline", "madd", "notes")
+    for lab in export.get("labels") or []:
+        errs = validate_label(lab)
+        key = f"{lab.get('reciterId')}/{lab.get('surah')}_{lab.get('ayah')}"
+        if errs:
+            out["invalid"].append((key, errs))
+            continue
+        dest = label_path(root, lab["reciterId"], int(lab["surah"]), int(lab["ayah"]))
+        if dest.is_file() and lab["status"] != "verified":
+            old = json.loads(dest.read_text(encoding="utf-8"))
+            if old.get("status") == "verified":
+                out["skipped"].append((key, "would overwrite a verified label"))
+                continue
+        clean = {k: lab[k] for k in keep if k in lab and lab[k] is not None}
+        if not clean.get("timeline"):
+            clean.pop("timeline", None)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(json.dumps(clean, ensure_ascii=False, indent=1) + "\n",
+                        encoding="utf-8")
+        out["written"].append(key)
+    if out["written"]:
+        write_index(root)
+    return out
+
+
 # ── CLI ─────────────────────────────────────────────────────────────────────
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
@@ -274,6 +380,11 @@ def main(argv: list[str] | None = None) -> int:
     i.add_argument("words_txt", type=Path)
     i.add_argument("madd_txt", type=Path)
     i.add_argument("--labeller", required=True)
+    ia = sub.add_parser("import-app", help="merge an in-app label checker export")
+    ia.add_argument("export", type=Path)
+    ia.add_argument("--root", type=Path, default=HAND_DIR)
+    ix = sub.add_parser("index", help="rewrite _index.json")
+    ix.add_argument("--root", type=Path, default=HAND_DIR)
     args = ap.parse_args(argv)
 
     if args.cmd == "draft":
@@ -304,6 +415,7 @@ def main(argv: list[str] | None = None) -> int:
             dest.write_text(json.dumps(lab, ensure_ascii=False, indent=1) + "\n",
                             encoding="utf-8")
             n += 1
+        write_index(args.out)
         print(f"wrote {n} draft labels for {args.reciter_id}")
     elif args.cmd == "export":
         lab = json.loads(args.label.read_text(encoding="utf-8"))
@@ -321,6 +433,18 @@ def main(argv: list[str] | None = None) -> int:
         args.label.write_text(json.dumps(out, ensure_ascii=False, indent=1) + "\n",
                               encoding="utf-8")
         print(f"verified {args.label}")
+    elif args.cmd == "import-app":
+        res = import_app(json.loads(args.export.read_text(encoding="utf-8")), args.root)
+        for k in res["written"]:
+            print(f"wrote {k}")
+        for k, why in res["skipped"]:
+            print(f"skipped {k}: {why}")
+        for k, errs in res["invalid"]:
+            print(f"INVALID {k}: {'; '.join(errs)}")
+        return 1 if res["invalid"] else 0
+    elif args.cmd == "index":
+        idx = write_index(args.root)
+        print(f"indexed {len(idx['labels'])} labels")
     return 0
 
 

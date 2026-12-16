@@ -30,6 +30,29 @@ python eval/hand_labels.py import eval/hand_labels/ar.husary/2_14.json \
 
 Importing marks the label `verified`. Re-running `draft` never overwrites a verified file.
 
+## Verifying in the app (testers)
+
+Testers listed in the Remote Config key `app_recitation_beta_uids` (and every debug build) see
+**Settings → Timing lab (testers)**. The lab reads `_index.json` and each label from this folder
+(raw GitHub, then jsDelivr). For each ayah the tester:
+
+- plays the ayah, a word, a madd or a repeat;
+- nudges edges by ±10 / ±40 ms;
+- picks the madd length (only the lengths the rule allows);
+- enters a name and switches on **Verified by ear**.
+
+Edits are saved on the phone. The share button exports them as `noor-hand-labels/1` JSON.
+To merge an export:
+
+```bash
+python eval/hand_labels.py import-app noor_hand_labels_<stamp>.json
+```
+
+Every label is validated (contiguous word indices, ordered spans, legal madd types and harakat,
+and a labeller on verified labels). Invalid labels are reported, the command exits with 1 and
+nothing is written for them. A draft never overwrites a verified file. `_index.json` is
+rewritten after `draft` and `import-app`, or by hand with `python eval/hand_labels.py index`.
+
 ## Scoring and gating
 
 ```bash
