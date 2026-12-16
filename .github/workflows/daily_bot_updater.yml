@@ -2,7 +2,8 @@ name: Daily Bot Score Updater
 
 on:
   schedule:
-    # Distinct UTC slots plus two late runs for delayed jobs.
+    # GitHub often runs these late or skips them. Each run writes every
+    # answer that is due (catching up two days) with its planned time.
     - cron: '17 3-23/2 * * *'
     - cron: '43 4-22/2 * * *'
   workflow_dispatch:

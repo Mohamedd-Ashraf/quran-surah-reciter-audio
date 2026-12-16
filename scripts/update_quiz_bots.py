@@ -1,11 +1,15 @@
 """Hourly quiz scheduler for the house accounts.
 
 The roster lives in the admin-only Firestore doc quiz_bot_config/roster:
-  {bots: [{id, tier, hour}], retired: [id], baselineActive: int}
+  {bots: [{id, tier, hour}], retired: [id], baselineActive: int,
+   pendingProfiles: [{id, on: YYYY-MM-DD, fields: {...}}]}
 Logs name accounts by roster position only, never by id or name.
 
-Run every hour (UTC). --dry-run previews without writing.
---as-of YYYY-MM-DD replays a past UTC day in full.
+Scheduled GitHub runs are often hours late or skipped, so every run
+writes all answers that are due, catches up the previous two days of the
+same month, and stamps each answer with its planned time, not the run time.
+
+--dry-run previews without writing. --as-of YYYY-MM-DD replays one past day.
 """
 
 from __future__ import annotations
@@ -228,38 +232,55 @@ def run(service_account_path: str, dry_run: bool, as_of: date | None) -> None:
             )
             break
 
-    plan = daily_plan(day, bots, set(retired))
-    print(
-        f"{day} UTC: {active} active players, leader {leader}, "
-        f"schedule {{{', '.join(f'{label[i]}: {h}' for i, h in plan.items())}}}, "
-        f"dry run: {dry_run}"
-    )
     by_id = {bot.id: bot for bot in bots}
-    for bot_id, hour in plan.items():
-        if live and hour > now.hour:
-            break
-        ref = board.document(bot_id)
-        snapshot = ref.get()
-        if not snapshot.exists:
-            print(f"Missing {label[bot_id]}, skipping")
-            continue
-        update = answer(by_id[bot_id], snapshot.to_dict(), day, leader)
-        if update is None:
-            continue
-        shown = {k: v for k, v in update.items() if k != "answeredIdsJson"}
-        print(f"{label[bot_id]} at {hour:02}:00 UTC slot: {shown}")
-        if not dry_run:
-            if live:
-                stamp = firestore.SERVER_TIMESTAMP
-            else:
-                minute = random.Random(f"minute:{day}:{bot_id}").randint(0, 59)
-                stamp = datetime(day.year, day.month, day.day, hour, minute, tzinfo=timezone.utc)
-            update["lastAnsweredTimestamp"] = stamp
-            update["lastUpdated"] = stamp
-            ref.update(update, option=db.write_option(last_update_time=snapshot.update_time))
-        # One answer per hourly tick today; replays process the whole day.
-        if live and not dry_run:
-            break
+    if live:
+        pending = roster.get("pendingProfiles", [])
+        due = [p for p in pending if p["on"] <= day.isoformat()]
+        for change in due:
+            print(f"Profile change for {label[change['id']]} (planned {change['on']})")
+            if not dry_run:
+                board.document(change["id"]).update(
+                    {**change["fields"], "lastUpdated": firestore.SERVER_TIMESTAMP}
+                )
+        if due and not dry_run:
+            roster_ref.update({"pendingProfiles": [p for p in pending if p not in due]})
+
+    for current in catch_up_days(day) if live else [day]:
+        plan = daily_plan(current, bots, set(retired))
+        print(
+            f"{current} UTC: {active} active players, leader {leader}, "
+            f"schedule {{{', '.join(f'{label[i]}: {h}' for i, h in plan.items())}}}, "
+            f"dry run: {dry_run}"
+        )
+        for bot_id, hour in plan.items():
+            if current == now.date() and hour > now.hour:
+                break
+            ref = board.document(bot_id)
+            snapshot = ref.get()
+            if not snapshot.exists:
+                print(f"Missing {label[bot_id]}, skipping")
+                continue
+            update = answer(by_id[bot_id], snapshot.to_dict(), current, leader)
+            if update is None:
+                continue
+            stamp = planned_time(current, hour, bot_id, now)
+            shown = {k: v for k, v in update.items() if k != "answeredIdsJson"}
+            print(f"{label[bot_id]} at {stamp:%H:%M} UTC: {shown}")
+            if not dry_run:
+                update["lastAnsweredTimestamp"] = stamp
+                update["lastUpdated"] = stamp
+                ref.update(update, option=db.write_option(last_update_time=snapshot.update_time))
+
+
+def catch_up_days(today: date) -> list[date]:
+    """Today plus up to two missed days, never crossing the monthly reset."""
+    days = [today - timedelta(days=n) for n in (2, 1, 0)]
+    return [d for d in days if d.month == today.month]
+
+
+def planned_time(day: date, hour: int, bot_id: str, now: datetime) -> datetime:
+    minute = random.Random(f"minute:{day}:{bot_id}").randint(0, 59)
+    return min(datetime(day.year, day.month, day.day, hour, minute, tzinfo=timezone.utc), now)
 
 
 if __name__ == "__main__":

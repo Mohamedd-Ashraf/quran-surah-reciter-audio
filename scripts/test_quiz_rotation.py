@@ -8,6 +8,8 @@ from update_quiz_bots import (
     Bot,
     Leader,
     answer,
+    catch_up_days,
+    planned_time,
     daily_plan,
     in_ramadan,
     month_status,
@@ -134,6 +136,34 @@ class AnswerTests(unittest.TestCase):
             data["lastAnsweredDate"] = "2026-12-30"
             self.assertEqual(answer(bot, data, day, Leader(200, True))["streak"], int(correct))
         self.assertEqual(outcomes, {True, False})
+
+
+class LateRunTests(unittest.TestCase):
+    def test_catch_up_stays_inside_the_month(self):
+        self.assertEqual(catch_up_days(date(2027, 1, 10)),
+                         [date(2027, 1, 8), date(2027, 1, 9), date(2027, 1, 10)])
+        self.assertEqual(catch_up_days(date(2027, 1, 2)), [date(2027, 1, 1), date(2027, 1, 2)])
+        self.assertEqual(catch_up_days(date(2027, 1, 1)), [date(2027, 1, 1)])
+
+    def test_answers_carry_their_planned_time(self):
+        from datetime import datetime, timezone
+        late = datetime(2027, 1, 10, 22, 38, tzinfo=timezone.utc)
+        stamp = planned_time(date(2027, 1, 10), 7, "abc", late)
+        self.assertEqual((stamp.date(), stamp.hour), (date(2027, 1, 10), 7))
+        self.assertEqual(stamp, planned_time(date(2027, 1, 10), 7, "abc", late))
+        early = datetime(2027, 1, 10, 7, 0, tzinfo=timezone.utc)
+        self.assertLessEqual(planned_time(date(2027, 1, 10), 7, "abc", early), early)
+        yesterday = planned_time(date(2027, 1, 9), 21, "abc", late)
+        self.assertEqual((yesterday.day, yesterday.hour), (9, 21))
+
+    def test_missed_days_replay_in_order(self):
+        bot = BOTS[0]
+        data = {"lastAnsweredDate": "2027-01-07", "streak": 3, "totalScore": 40}
+        for day in catch_up_days(date(2027, 1, 10)):
+            update = answer(bot, data, day, Leader(300, True))
+            data.update(update)
+        self.assertEqual(data["lastAnsweredDate"], "2027-01-10")
+        self.assertEqual(data["totalAnswered"], 3)
 
 
 if __name__ == "__main__":
