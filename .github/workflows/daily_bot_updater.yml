@@ -2,7 +2,9 @@ name: Daily Bot Score Updater
 
 on:
   schedule:
-    - cron: '0 7 * * *'
+    # Distinct UTC slots plus two late runs for delayed jobs.
+    - cron: '17 3-23/2 * * *'
+    - cron: '43 4-22/2 * * *'
   workflow_dispatch:
     inputs:
       dry_run:
@@ -27,8 +29,11 @@ jobs:
     name: Update bot scores
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    concurrency: daily-quiz-bots
     steps:
       - uses: actions/checkout@v4
+        with:
+          sparse-checkout: scripts
 
       - uses: actions/setup-python@v5
         with:
@@ -44,9 +49,11 @@ jobs:
           python -c "import os,pathlib; pathlib.Path('/tmp/sa.json').write_text(os.environ['FIREBASE_SERVICE_ACCOUNT_JSON'], encoding='utf-8')"
 
       - name: Run daily bot updater
+        env:
+          DRY_RUN: ${{ github.event.inputs.dry_run }}
+          AS_OF: ${{ github.event.inputs.as_of }}
         run: |
-          DRY_FLAG=""
-          if [ "${{ github.event.inputs.dry_run }}" = "true" ]; then DRY_FLAG="--dry-run"; fi
-          AS_OF=""
-          if [ -n "${{ github.event.inputs.as_of }}" ]; then AS_OF="--as-of ${{ github.event.inputs.as_of }}"; fi
-          python scripts/update_quiz_bots.py -s /tmp/sa.json $DRY_FLAG $AS_OF
+          args=()
+          if [ "$DRY_RUN" = "true" ]; then args+=(--dry-run); fi
+          if [ -n "$AS_OF" ]; then args+=(--as-of "$AS_OF"); fi
+          python scripts/update_quiz_bots.py -s /tmp/sa.json "${args[@]}"
