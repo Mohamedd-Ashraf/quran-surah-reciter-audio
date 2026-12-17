@@ -222,14 +222,8 @@ jobs:
           failed = [x for s in summaries for x in s.get("failures", [])]
           audio = sum(s.get("audioSeconds", 0) for s in summaries)
           wall = max([s.get("wallSeconds", 0) for s in summaries] or [0])
-          # Rebuild index over every reciter in the v2 tree.
-          root = Path(os.environ["OUT_TREE"])
-          index = {"schemaVersion": 2, "reciters": [
-              {"reciterId": d.name, "ayahJsonCount": sum(
-                  1 for f in d.rglob("*.json") if not f.name.startswith("_"))}
-              for d in sorted(root.iterdir()) if d.is_dir()
-          ]}
-          (root / "_index.json").write_text(json.dumps(index, indent=2) + "\n")
+          # The index (with per-reciter revisions) is written by
+          # runner/write_v2_index.py in the next step.
           rep = Path("reports/v2") / rid
           rep.mkdir(parents=True, exist_ok=True)
           report = {"reciterId": rid, "copied": copied, "planned": planned,
@@ -249,6 +243,16 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ env.PYTHON_VERSION }}
+
+      # Data revision: stamp this reciter's files and bump its revision in
+      # _index.json, so installed apps refetch cached ayahs (no app update).
+      - name: Index and data revision
+        if: ${{ inputs.sweep_jump_penalties == '' }}
+        run: |
+          git fetch -q origin main || true
+          python3 "$TOOL_ROOT/runner/write_v2_index.py" --tree "$OUT_TREE" \
+            --reciter-id "${{ inputs.reciter_id }}" --revision "${{ github.run_id }}" \
+            --upstream-ref origin/main --stamp
 
       # E6: reciter consistency profile (median harakat per madd type). The app
       # uses it as the tatweel length when a madd's own measurement is uncertain.
@@ -271,17 +275,11 @@ jobs:
             if git push origin HEAD:main; then echo "pushed=true" >> "$GITHUB_OUTPUT"; exit 0; fi
             sleep $(( (RANDOM % 30) + 5 ))
             git pull --rebase -X theirs origin main || true
-            # Index is regenerated: take a fresh count after rebase.
-            python3 - <<'PY'
-          import json
-          from pathlib import Path
-          root = Path("word-alignment-v2")
-          idx = {"schemaVersion": 2, "reciters": [
-              {"reciterId": d.name, "ayahJsonCount": sum(
-                  1 for f in d.rglob("*.json") if not f.name.startswith("_"))}
-              for d in sorted(root.iterdir()) if d.is_dir()]}
-          (root / "_index.json").write_text(json.dumps(idx, indent=2) + "\n")
-          PY
+            # Index is regenerated after rebase: fresh counts, the other
+            # reciters' latest revisions from origin/main, this run's bump.
+            python3 "$TOOL_ROOT/runner/write_v2_index.py" --tree "$OUT_TREE" \
+              --reciter-id "${{ inputs.reciter_id }}" --revision "${{ github.run_id }}" \
+              --upstream-ref origin/main
             git add "$OUT_TREE/_index.json"
             git commit -q --amend --no-edit || true
           done
