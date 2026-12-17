@@ -47,6 +47,13 @@ SILENCE_DB_BELOW_PEAK = 32.0
 # A word must not straddle a stop: quieter than this for at least this long.
 SPLIT_DB_BELOW_PEAK = 28.0
 SPLIT_MIN_MS = 300
+# At most this many of a word's CTC tokens may sit on the far side of the
+# silence: a straddle moves a wasl-only sound (tanween idgham, final vowel),
+# never half a word. A quiet consonant inside a word (fa, sin, a hamza or
+# qalqala closure) leaves several tokens on each side and is not a stop.
+SPLIT_MAX_STRAY_TOKENS = 2
+# Waqf signs (sala, qala, jim, lazim, mu'anaqa, la): a stop is expected after.
+WAQF_MARKS = frozenset("\u06D6\u06D7\u06D8\u06D9\u06DA\u06DB\u06DC")
 
 
 @dataclass
@@ -315,9 +322,11 @@ class PhonemeEngine:
             timeline.append([o.word, s_ms, max(s_ms + 1, min(end, limit))])
         # Split rule only: breath pauses in loud / reverberant recordings sit
         # 26-30 dB under the peak, above the 32 dB pause threshold.
+        waqf_after = {i for i, w in enumerate(words) if WAQF_MARKS & set(w)}
         _split_straddled_silences(timeline, occs, fms, rms_db, rms_ms,
                                   float(np.max(rms_db)) - SPLIT_DB_BELOW_PEAK,
-                                  min_ms=SPLIT_MIN_MS)
+                                  min_ms=SPLIT_MIN_MS, strict_db=silence_db,
+                                  waqf_after=waqf_after)
 
         # Pauses: silence between any two consecutive occurrences.
         pauses: list[dict[str, int]] = []
@@ -638,9 +647,21 @@ def _silent_runs(rms_db: np.ndarray, rms_ms: float, silence_db: float,
     return out
 
 
+def _longest_silent_ms(rms_db: np.ndarray, rms_ms: float, silence_db: float,
+                       lo_ms: int, hi_ms: int) -> float:
+    """Longest run of frames under ``silence_db`` within [lo, hi)."""
+    best = run = 0
+    for v in rms_db[int(lo_ms // rms_ms): int(hi_ms // rms_ms)]:
+        run = run + 1 if v < silence_db else 0
+        best = max(best, run)
+    return best * rms_ms
+
+
 def _split_straddled_silences(timeline: list[list[int]], occs, fms: float,
                               rms_db: np.ndarray, rms_ms: float, silence_db: float,
-                              min_ms: int = MIN_PAUSE_MS) -> int:
+                              min_ms: int = MIN_PAUSE_MS, strict_db: float | None = None,
+                              waqf_after: set[int] | None = None,
+                              max_stray: int = SPLIT_MAX_STRAY_TOKENS) -> int:
     """No spoken occurrence may straddle a real silence (>= ``min_ms``).
 
     The phonetic reference is the connected (wasl) reading. When the reciter
@@ -652,7 +673,10 @@ def _split_straddled_silences(timeline: list[list[int]], occs, fms: float,
     For each occurrence that contains a silence, the side holding most of its
     tokens keeps the word; the other side is handed to the neighbour (the
     speech before the silence ends the previous occurrence, or the next one
-    starts after it). Returns the number of splits (mutates ``timeline``).
+    starts after it). Only a few stray tokens may move (``max_stray``). With
+    ``strict_db``, a boundary without a waqf sign (``waqf_after`` holds the
+    0-based words followed by one) needs the silence at that stricter level.
+    Returns the number of splits (mutates ``timeline``).
     """
     splits = 0
     for ti, row in enumerate(timeline):
@@ -666,6 +690,12 @@ def _split_straddled_silences(timeline: list[list[int]], occs, fms: float,
         a, b = max(runs, key=lambda r: r[1] - r[0])
         before = sum(1 for t in tok_ms if t < a)
         after = sum(1 for t in tok_ms if t >= a)
+        if min(before, after) > max_stray:
+            continue  # a quiet stretch inside the word, not a stop
+        boundary = o.word - 1 if after >= before else o.word
+        if strict_db is not None and boundary not in (waqf_after or set()):
+            if _longest_silent_ms(rms_db, rms_ms, strict_db, a, b) < min_ms:
+                continue
         if after >= before:
             # Speech inside this span before the silence is the previous
             # occurrence's tail (only if there is any: a span may simply start

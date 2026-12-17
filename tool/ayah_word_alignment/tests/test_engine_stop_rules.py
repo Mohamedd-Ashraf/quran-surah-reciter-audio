@@ -82,6 +82,32 @@ class StopRulesTest(unittest.TestCase):
         self.assertEqual(tl[0][2], 1000)
         self.assertEqual(tl[1][1], 2000)
 
+    def test_quiet_consonant_inside_a_word_is_not_a_stop(self):
+        # 105:5 مَّأۡكُولِۭ / 12:30 نَّفۡسِهِۦ: a 400 ms quiet hamza closure or
+        # fricative with 3 tokens on each side must not split the word.
+        rms, ms = _rms([(1000, -20), (400, -50), (1000, -20)])
+        occs = [Occurrence(word=0, tok_spans=[(0, 0, 8), (1, 8, 16), (2, 16, 24),
+                                              (3, 35, 43), (4, 43, 51), (5, 51, 59)])]
+        tl = [[0, 0, 2400]]
+        self.assertEqual(_split_straddled_silences(tl, occs, 40.0, rms, ms, -45), 0)
+        self.assertEqual(tl, [[0, 0, 2400]])
+
+    def test_no_waqf_needs_the_strict_level(self):
+        # A stray token across a 28-dB-deep (not 32) quiet: split only at a waqf.
+        def run(waqf):
+            rms, ms = _rms([(1000, -20), (1000, -50), (1000, -20)])
+            occs = [Occurrence(word=0, tok_spans=[(0, 0, 5), (1, 5, 20)]),
+                    Occurrence(word=1, tok_spans=[(2, 22, 23), (3, 50, 55), (4, 55, 60),
+                                                  (5, 60, 74)])]
+            tl = [[0, 0, 880], [1, 880, 3000]]
+            n = _split_straddled_silences(tl, occs, 40.0, rms, ms, -48 + 0.0 + 3,
+                                          strict_db=-52, waqf_after=waqf)
+            return n, tl
+        self.assertEqual(run(set())[0], 0)
+        n, tl = run({0})
+        self.assertEqual(n, 1)
+        self.assertEqual(tl[1][1], 2000)
+
     def test_short_dip_is_not_a_stop(self):
         rms, ms = _rms([(1000, -20), (120, -70), (1000, -20)])
         occs = [Occurrence(word=0, tok_spans=[(0, 0, 10), (1, 30, 50)])]
