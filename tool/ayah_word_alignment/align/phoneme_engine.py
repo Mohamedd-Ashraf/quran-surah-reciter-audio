@@ -44,6 +44,9 @@ OVERLAP_S = 4.0
 MIN_PAUSE_MS = 200
 RMS_WIN_MS = 20
 SILENCE_DB_BELOW_PEAK = 32.0
+# A word must not straddle a stop: quieter than this for at least this long.
+SPLIT_DB_BELOW_PEAK = 28.0
+SPLIT_MIN_MS = 300
 
 
 @dataclass
@@ -305,7 +308,16 @@ class PhonemeEngine:
             end = int(o.end * fms)
             while end + RMS_WIN_MS <= limit and not is_silent_ms(end):
                 end += RMS_WIN_MS
+            # CTC may park the last token inside the following silence: the
+            # audible end is where the sound stops, so trim silent frames.
+            while end - RMS_WIN_MS > s_ms + RMS_WIN_MS and is_silent_ms(end - RMS_WIN_MS):
+                end -= RMS_WIN_MS
             timeline.append([o.word, s_ms, max(s_ms + 1, min(end, limit))])
+        # Split rule only: breath pauses in loud / reverberant recordings sit
+        # 26-30 dB under the peak, above the 32 dB pause threshold.
+        _split_straddled_silences(timeline, occs, fms, rms_db, rms_ms,
+                                  float(np.max(rms_db)) - SPLIT_DB_BELOW_PEAK,
+                                  min_ms=SPLIT_MIN_MS)
 
         # Pauses: silence between any two consecutive occurrences.
         pauses: list[dict[str, int]] = []
@@ -424,8 +436,16 @@ class PhonemeEngine:
             stops_here = ti + 1 >= len(timeline) or (
                 timeline[ti + 1][1] - timeline[ti][2] >= MIN_PAUSE_MS
             )
-            if mtype in ("tabii", "badal") and stops_here and run[-1] >= b - 2:
-                mtype, allowed = "arid", (2, 4, 6)
+            if stops_here and mtype in ("tabii", "badal"):
+                tail = [ref.phonemes[tok_ph[kk]] for kk in range(run[-1] + 1, b)
+                        if kk < len(tok_ph)]
+                stop_kind = _madd_at_stop(tail)
+                if not tail and _is_silah(ref.phonemes, m.ph_start, m.symbol):
+                    stop_kind = "drop"
+                if stop_kind == "drop":
+                    continue  # silah / wasl-only madd: not pronounced at a stop
+                if stop_kind == "arid":
+                    mtype, allowed = "arid", (2, 4, 6)
             end_f = last_spike + 1 if last_spike is not None else f1
             out.append(
                 MaddOut(
@@ -566,6 +586,104 @@ def _count_spikes(
             last = f
         prev = g
     return count, last
+
+
+_PH_VOWELS = frozenset("\u064E\u064F\u0650")  # short vowels in the phonetic script
+_PH_MADD = frozenset("\u0627\u06E5\u06E6")  # alif, small waw, small ya (madd runs)
+
+
+def _madd_at_stop(tail: list[str]) -> str:
+    """How a natural madd reads when the reciter stops on its word.
+
+    ``tail`` is the phonetic text after the madd run up to the word end (the
+    wasl reading). At a stop the final short vowel, tanween and silah drop:
+      * exactly one consonant left after the madd  -> ``arid`` (2/4/6);
+      * nothing after the madd (word-final madd letter) -> ``keep`` (tabii);
+      * (the caller drops a word-final silah, see ``_is_silah``);
+      * two or more consonants -> ``keep``.
+    """
+    cons = [c for c in tail if c not in _PH_VOWELS and c not in _PH_MADD and c.strip()]
+    if not tail:
+        return "keep"
+    if len(cons) == 1:
+        return "arid"
+    return "keep"
+
+
+def _is_silah(phonemes: str, ph_start: int, symbol: str) -> bool:
+    """A word-final waw/ya madd right after the pronoun ``ha`` (هُۥ / هِۦ):
+    the silah, read only in wasl and dropped at a stop."""
+    if symbol not in ("\u06E5", "\u06E6") or ph_start < 2:
+        return False
+    return phonemes[ph_start - 1] in _PH_VOWELS and phonemes[ph_start - 2] == "\u0647"
+
+
+def _silent_runs(rms_db: np.ndarray, rms_ms: float, silence_db: float,
+                 lo_ms: int, hi_ms: int, min_ms: int) -> list[tuple[int, int]]:
+    """Runs of silent RMS frames (>= ``min_ms``) strictly inside (lo, hi)."""
+    out = []
+    i = int(lo_ms // rms_ms) + 1
+    end = min(len(rms_db), int(hi_ms // rms_ms))
+    while i < end:
+        if rms_db[i] < silence_db:
+            j = i
+            while j < end and rms_db[j] < silence_db:
+                j += 1
+            a, b = int(i * rms_ms), int(j * rms_ms)
+            if b - a >= min_ms and j < end:
+                out.append((a, b))
+            i = j
+        else:
+            i += 1
+    return out
+
+
+def _split_straddled_silences(timeline: list[list[int]], occs, fms: float,
+                              rms_db: np.ndarray, rms_ms: float, silence_db: float,
+                              min_ms: int = MIN_PAUSE_MS) -> int:
+    """No spoken occurrence may straddle a real silence (>= ``min_ms``).
+
+    The phonetic reference is the connected (wasl) reading. When the reciter
+    stops on a word (e.g. ``غِشَٰوَةٞۖ`` read ``...wah``), sounds that only exist
+    in wasl (the tanween ``-tun``) get squeezed into the tail of that word, and
+    the next word's first token can land there too: the next word then
+    "starts" before the silence and the pause disappears inside it.
+
+    For each occurrence that contains a silence, the side holding most of its
+    tokens keeps the word; the other side is handed to the neighbour (the
+    speech before the silence ends the previous occurrence, or the next one
+    starts after it). Returns the number of splits (mutates ``timeline``).
+    """
+    splits = 0
+    for ti, row in enumerate(timeline):
+        _, s_ms, e_ms = row
+        runs = _silent_runs(rms_db, rms_ms, silence_db, s_ms, e_ms, min_ms)
+        if not runs:
+            continue
+        o = occs[ti]
+        tok_ms = [int(t * fms) for _, t, _ in o.tok_spans]
+        # The longest silence decides (one stop per occurrence is the norm).
+        a, b = max(runs, key=lambda r: r[1] - r[0])
+        before = sum(1 for t in tok_ms if t < a)
+        after = sum(1 for t in tok_ms if t >= a)
+        if after >= before:
+            # Speech inside this span before the silence is the previous
+            # occurrence's tail (only if there is any: a span may simply start
+            # in the silence).
+            if ti > 0 and a - s_ms > rms_ms:
+                prev = timeline[ti - 1]
+                prev[2] = max(prev[1] + 1, prev[2], a)
+            row[1] = b
+        else:
+            row[2] = max(row[1] + 1, a)
+            if ti + 1 < len(timeline):
+                # The speech after the silence (claimed by this occurrence's
+                # stray token) is the next occurrence's start.
+                nxt = timeline[ti + 1]
+                if b < nxt[2]:
+                    nxt[1] = min(nxt[1], b)
+        splits += 1
+    return splits
 
 
 def _rms_db(wave: np.ndarray) -> tuple[np.ndarray, float]:
